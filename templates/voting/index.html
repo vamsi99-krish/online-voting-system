@@ -1,0 +1,176 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<div class="dashboard-header">
+    <h1>Election Candidates</h1>
+    <p style="color: var(--text-muted);">Please review the candidates below and cast your vote.</p>
+</div>
+
+{% if has_voted %}
+    <div class="vote-status">
+        ✓ You have already cast your vote. Thank you for participating!
+    </div>
+{% endif %}
+
+{% if not has_face_photo %}
+    <div class="alert alert-error" style="margin-bottom: 20px;">
+        <strong>Warning:</strong> You do not have a registered face photo. Face verification will be skipped for your vote. To secure your account, please contact an administrator to add your photo.
+    </div>
+{% endif %}
+
+<div class="candidates-grid">
+    {% for candidate in candidates %}
+        <div class="candidate-card">
+            {% if candidate.symbol %}
+                <div class="candidate-symbol-container">
+                    <img src="{{ candidate.symbol.url }}" alt="{{ candidate.name }}'s symbol" class="candidate-symbol">
+                </div>
+            {% endif %}
+            <h3 class="candidate-name">{{ candidate.name }}</h3>
+            <p class="candidate-bio">{{ candidate.bio }}</p>
+            {% if not has_voted %}
+                <form method="post" action="{% url 'vote' candidate.id %}" class="vote-form" id="voteForm-{{ candidate.id }}">
+                    {% csrf_token %}
+                    <input type="hidden" name="face_photo_data" id="facePhotoData-{{ candidate.id }}">
+                    <button type="button" class="btn btn-primary start-vote-btn" style="width: 100%;" data-candidateid="{{ candidate.id }}" data-candidatename="{{ candidate.name }}">Vote for {{ candidate.name }}</button>
+                </form>
+            {% else %}
+                <button class="btn btn-outline" style="width: 100%; opacity: 0.5; cursor: not-allowed;" disabled>Voted</button>
+            {% endif %}
+        </div>
+    {% empty %}
+        <div style="grid-column: 1 / -1; text-align: center; color: var(--text-muted); padding: 40px; background: var(--card-bg); border-radius: 12px; border: 1px dashed var(--border-color);">
+            No candidates have been added yet. Please check back later.
+        </div>
+    {% endfor %}
+</div>
+
+<!-- Verification Modal Overlay -->
+<div id="recordingModal" style="display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.8); z-index: 1000; align-items: center; justify-content: center; backdrop-filter: blur(5px);">
+    <div style="background: var(--card-bg); padding: 30px; border-radius: 16px; border: 1px solid var(--border-color); text-align: center; max-width: 400px; width: 90%;">
+        <h3 id="modalTitle" style="margin-bottom: 20px;">Verifying Identity...</h3>
+        
+        <div class="camera-container" id="voteCameraContainer" style="display: block; margin-bottom: 20px;">
+            <video id="webcamPreview" autoplay muted playsinline class="webcam-video"></video>
+            <div class="camera-overlay">
+                <div class="face-guide"></div>
+                <p style="color: rgba(255,255,255,0.7); font-size: 0.8rem; margin-top: 10px; text-shadow: 1px 1px 3px #000;">Position your face within the circle</p>
+            </div>
+            <div id="recordingIndicator" style="display: none; position: absolute; top: 10px; right: 10px; background: rgba(239, 68, 68, 0.9); color: white; padding: 4px 10px; border-radius: 20px; font-size: 0.8rem; font-weight: bold; animation: pulse 1s infinite;">
+                ⏺ Securing Vote
+            </div>
+        </div>
+        
+        <p id="modalStatus" style="color: var(--text-muted); font-size: 0.95rem; margin-bottom: 20px;">Please face the camera. Verifying identity...</p>
+        
+        <canvas id="votePhotoCanvas" style="display: none;"></canvas>
+        
+        <button type="button" id="cancelVoteBtn" class="btn btn-outline" style="width: 100%;">Cancel</button>
+    </div>
+</div>
+
+<style>
+@keyframes pulse {
+    0% { opacity: 1; }
+    50% { opacity: 0.5; }
+    100% { opacity: 1; }
+}
+</style>
+
+<script>
+document.addEventListener('DOMContentLoaded', () => {
+    const voteBtns = document.querySelectorAll('.start-vote-btn');
+    const modal = document.getElementById('recordingModal');
+    const videoPreview = document.getElementById('webcamPreview');
+    const modalStatus = document.getElementById('modalStatus');
+    const modalTitle = document.getElementById('modalTitle');
+    const recordingIndicator = document.getElementById('recordingIndicator');
+    const cancelVoteBtn = document.getElementById('cancelVoteBtn');
+    const votePhotoCanvas = document.getElementById('votePhotoCanvas');
+
+    let stream = null;
+    let verificationTimeout = null;
+    let isVoting = false;
+
+    // Handle cancel
+    cancelVoteBtn.addEventListener('click', () => {
+        if (stream) {
+            stream.getTracks().forEach(track => track.stop());
+            stream = null;
+        }
+        clearTimeout(verificationTimeout);
+        modal.style.display = 'none';
+        isVoting = false;
+    });
+
+    voteBtns.forEach(btn => {
+        btn.addEventListener('click', async (e) => {
+            if (isVoting) return;
+            isVoting = true;
+            
+            const candidateId = e.target.getAttribute('data-candidateid');
+            const candidateName = e.target.getAttribute('data-candidatename');
+            const form = document.getElementById(`voteForm-${candidateId}`);
+            const facePhotoDataInput = document.getElementById(`facePhotoData-${candidateId}`);
+            
+            // Show modal
+            modal.style.display = 'flex';
+            modalTitle.textContent = `Voting for ${candidateName}`;
+            modalStatus.textContent = "Requesting camera access...";
+            modalStatus.style.color = "var(--text-muted)";
+            recordingIndicator.style.display = 'none';
+            cancelVoteBtn.style.display = 'block';
+
+            try {
+                // Get camera stream
+                stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480, facingMode: 'user' }, audio: false });
+                videoPreview.srcObject = stream;
+                
+                // Wait a moment for video to play and user to get ready
+                await new Promise(r => setTimeout(r, 1500));
+                
+                if (!isVoting) return; // Cancelled during wait
+                
+                modalStatus.textContent = "Capturing face for verification...";
+                recordingIndicator.style.display = 'block';
+
+                // Capture face photo after 2 seconds
+                verificationTimeout = setTimeout(() => {
+                    if (!isVoting) return;
+                    
+                    modalStatus.textContent = "Verifying identity & submitting vote...";
+                    recordingIndicator.style.display = 'none';
+                    cancelVoteBtn.style.display = 'none'; // Prevent cancel during submit
+
+                    // Capture photo
+                    votePhotoCanvas.width = videoPreview.videoWidth || 640;
+                    votePhotoCanvas.height = videoPreview.videoHeight || 480;
+                    const ctx = votePhotoCanvas.getContext('2d');
+                    ctx.drawImage(videoPreview, 0, 0);
+                    const dataUrl = votePhotoCanvas.toDataURL('image/jpeg', 0.9);
+                    
+                    facePhotoDataInput.value = dataUrl;
+
+                    // Stop camera stream
+                    if (stream) {
+                        stream.getTracks().forEach(track => track.stop());
+                        stream = null;
+                    }
+
+                    // Submit form properly so Django messages are preserved during redirect
+                    form.submit();
+
+                }, 2000);
+
+            } catch (err) {
+                console.error("Camera error:", err);
+                modalStatus.textContent = "Camera access required for face verification.";
+                modalStatus.style.color = "var(--danger)";
+                isVoting = false;
+                // Leave modal up with error, let them cancel
+            }
+        });
+    });
+});
+</script>
+{% endblock %}
